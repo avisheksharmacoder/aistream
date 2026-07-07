@@ -1,7 +1,9 @@
 from fastapi import FastAPI, Request, Depends
+from fastapi.responses import StreamingResponse
 import logfire
 from contextlib import asynccontextmanager
 import uvicorn
+import asyncio
 import uuid
 import secrets
 from httpx import AsyncClient, Timeout, TimeoutException
@@ -26,15 +28,16 @@ logfire.configure()
 bearer_scheme = HTTPBearer()
 
 
-# create a user and a token API key for testing.
+# 2 service functions.
 #####################################################################################
+# create a user and a token API key for testing.
 def create_test_environment() -> str:
     """
     create the user and api key for the user.
     """
     user_id = uuid.uuid4()
     MOCK_USERS_TABLE[user_id] = {"id": user_id, "tier": "Free"}
-    raw_api_key = "Bearer" + secrets.token_urlsafe(32)
+    raw_api_key = "sk_live" + secrets.token_urlsafe(32)
     key_hash = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()
     MOCK_API_KEYS_TABLE[key_hash] = {
         "id": uuid.uuid4(),
@@ -47,6 +50,16 @@ def create_test_environment() -> str:
 
 TEST_API_KEY = create_test_environment()
 print(f"Testing api key = {TEST_API_KEY}")
+
+
+# deduct the budget
+async def deduct_tokens_from_api_key(key_hash: str, tokens_used: int) -> None:
+    key_record = MOCK_API_KEYS_TABLE[key_hash]
+    if key_record:
+        key_record["tokens_balance"] = max(
+            1, key_record["tokens_balance"] - tokens_used
+        )
+
 
 #####################################################################################
 
@@ -69,6 +82,7 @@ class CustomMiddlewareForTokens:
         docs_path = scope.get("path", "")
         if docs_path in ["/docs", "/openapi.json", "/redoc"]:
             await self.app(scope, receive, send)
+            return
 
         # extract the headers from the scope. if none available,
         # if none available, return list.
@@ -78,15 +92,16 @@ class CustomMiddlewareForTokens:
         auth_header = headers_from_request.get(b"authorization", b"").decode("utf-8")
 
         # if bearer not in API key, send error response.
-        if not auth_header.startswith("Bearer "):
+        if not auth_header.lower().startswith("bearer "):
+            print(f"[DEBUG] auth_header failed: {auth_header}")
             await self._send_raw_error_response(
-                send, 401, {"error": "token limits exceeded"}
+                send, 401, {"error": "Missing or invalid Bearer token"}
             )
             return
 
         # here we do the rate limit or tokens check,
         # for now, a simulated check, by getting the api key.
-        api_key = auth_header.split(" ")[1]
+        api_key = auth_header[7:].strip()
         # check key as it is and in table.
         key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         key_record = MOCK_API_KEYS_TABLE.get(key_hash)
@@ -148,11 +163,10 @@ app.add_middleware(CustomMiddlewareForTokens)
 logfire.instrument_fastapi(app)
 
 
-@app.post("/v1/models/completions", response_model=ChatCompletionResponse)
+@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def generate_response(
     request: Request,
     body: ChatCompletionRequest,
-    api_token: str = Depends(bearer_scheme),
 ) -> ChatCompletionResponse:
     """
     will only execute if the api key exists or has tokens budget.
@@ -166,49 +180,83 @@ async def generate_response(
     ollama_payload = {
         "model": OLLAMA_MODEL,
         "prompt": last_user_prompt,
-        "stream": False,
+        "stream": True,
     }
 
-    # try catch block for getting the response from ollama or raise exception.
-    try:
-        ollama_response = await request.state.ollama_client.post(
-            "/api/generate", json=ollama_payload
-        )
-        # if response generation has failed, then send error response, not token cuts.
-        if not ollama_response.status_code == 200:
-            return ChatCompletionResponse(
-                id=uuid.uuid4(),
-                model=OLLAMA_MODEL,
-                response="Error: failed to generate a response from ollama",
-                tokens_consumed=0,
-                tokens_remaining=key_record["tokens_balance"],
-            )
-
-        # if response has generated, do token cuts and send out the response.
-        data = ollama_response.json()
-        ai_response_text = data.get("response", "")
+    async def event_generator():
         input_tokens = len(last_user_prompt) // 4
-        output_tokens = len(ai_response_text) // 4
-        total = max(1, input_tokens + output_tokens)
-        # reduce tokens from the database, for that user of that api key.
-        key_record["tokens_balance"] = max(1, key_record["tokens_balance"]) - total
-        return ChatCompletionResponse(
-            id=uuid.uuid4(),
-            model=OLLAMA_MODEL,
-            response=ai_response_text,
-            tokens_consumed=total,
-            tokens_remaining=key_record["tokens_balance"],
-        )
+        output_tokens = 0
 
-    except TimeoutException:
-        return ChatCompletionResponse(
-            id=uuid.uuid4(),
-            model=OLLAMA_MODEL,
-            response="Error: failed to generate a response in the given time",
-            tokens_consumed=0,
-            tokens_remaining=key_record["tokens_balance"],
-        )
+        try:
+            async with request.state.ollama_client.stream(
+                "POST", url="/api/generate", json=ollama_payload
+            ) as ollama_response:
+                if not ollama_response.status_code == 200:
+                    yield f"data: {json.dumps({'error': 'failed to generate stream response'})}"
+                    return
+
+                # now iterate over the raw bytes and send to client.
+                async for chunk in ollama_response.aiter_lines():
+                    if chunk:
+                        data = json.loads(chunk)
+                        data_chunk = data.get("response", "")
+                        output_tokens += len(data_chunk) // 4
+                        yield f"data: {json.dumps({'response': data_chunk})}\n\n"
+                        if data.get("done"):
+                            break
+
+            # send the termination signal.
+            yield "data: [DONE]\n\n"
+
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+        finally:
+            total_tokens_used = max(1, input_tokens + output_tokens)
+            asyncio.create_task(deduct_tokens_from_api_key(key_hash, total_tokens_used))
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    # # try catch block for getting the response from ollama or raise exception.
+    # try:
+    #     ollama_response = await request.state.ollama_client.post(
+    #         "/api/generate", json=ollama_payload
+    #     )
+    #     # if response generation has failed, then send error response, not token cuts.
+    #     if not ollama_response.status_code == 200:
+    #         return ChatCompletionResponse(
+    #             id=uuid.uuid4(),
+    #             model=OLLAMA_MODEL,
+    #             response="Error: failed to generate a response from ollama",
+    #             tokens_consumed=0,
+    #             tokens_remaining=key_record["tokens_balance"],
+    #         )
+
+    #     # if response has generated, do token cuts and send out the response.
+    #     data = ollama_response.json()
+    #     ai_response_text = data.get("response", "")
+    #     input_tokens = len(last_user_prompt) // 4
+    #     output_tokens = len(ai_response_text) // 4
+    #     total = max(1, input_tokens + output_tokens)
+    #     # reduce tokens from the database, for that user of that api key.
+    #     key_record["tokens_balance"] = max(1, key_record["tokens_balance"]) - total
+    #     return ChatCompletionResponse(
+    #         id=uuid.uuid4(),
+    #         model=OLLAMA_MODEL,
+    #         response=ai_response_text,
+    #         tokens_consumed=total,
+    #         tokens_remaining=key_record["tokens_balance"],
+    #     )
+
+    # except TimeoutException:
+    #     return ChatCompletionResponse(
+    #         id=uuid.uuid4(),
+    #         model=OLLAMA_MODEL,
+    #         response="Error: failed to generate a response in the given time",
+    #         tokens_consumed=0,
+    #         tokens_remaining=key_record["tokens_balance"],
+    #     )
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("main:app", host="127.0.0.1", port=8000)
