@@ -1,9 +1,10 @@
-from fastapi import FastAPI, Request, Depends
+from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 import logfire
 from contextlib import asynccontextmanager
 import uvicorn
 import asyncio
+from asyncio.queues import Queue
 import uuid
 import secrets
 from httpx import AsyncClient, Timeout, TimeoutException
@@ -11,6 +12,7 @@ from src.models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessageListItem,
+    DocumentProcessRequest,
 )
 import json
 import hashlib
@@ -20,6 +22,17 @@ from src.apikey import MOCK_API_KEYS_TABLE, MOCK_USERS_TABLE
 
 
 OLLAMA_MODEL = "hf.co/LiquidAI/LFM2.5-230M-GGUF:q4_k_m"
+
+MOCK_TASKS_TABLE = {}
+
+# Structure of a task record:
+# MOCK_TASKS_TABLE[task_id] = {
+#     "id": str(task_id),
+#     "status": "pending" | "processing" | "completed" | "failed",
+#     "result": str | None,
+#     "error": str | None
+# }
+
 
 # configure logfire.
 logfire.configure()
@@ -143,6 +156,52 @@ class CustomMiddlewareForTokens:
 # ---------------------------------------------------------------------------------------------
 
 
+# background worker.
+async def document_procesing_worker(queue: Queue, ollama_client: AsyncClient):
+    """
+    This background worker processes the documents received from the user
+    one by one and does not block the main event loop of fastapi.
+    So the main loop that processes incoming requests remain responsive.
+    """
+    print("[WORKER] background worker has started !!")
+    while True:
+        try:
+            current_task_data = await queue.get()
+            task_id = current_task_data["task_id"]
+            task_document_content = current_task_data["content"]
+
+            # we assume the MOCK_TASKS_TABLE has the record, so we update the tasks entry.
+            print(f"[WORKER] Picked up task at task id = {task_id}")
+            MOCK_TASKS_TABLE[task_id]["status"] = "processing"
+
+            # async hold for 5 sec, to simulate a heeavy processing
+            await asyncio.sleep(5)
+
+            # dummy summary result.
+            summary: int = (
+                f"result of document {task_id} = {len(task_document_content)}"
+            )
+
+            # update the central state table.
+            MOCK_TASKS_TABLE[task_id]["status"] = "completed"
+            MOCK_TASKS_TABLE[task_id]["result"] = summary
+            print(f"worker has completed task {task_id}")
+            # done.
+
+        except Exception as e:
+            print(f"error processing task {task_id} = {str(e)}")
+            if task_id in MOCK_TASKS_TABLE:
+                MOCK_TASKS_TABLE[task_id]["error"] = str(e)
+                MOCK_TASKS_TABLE[task_id]["status"] = "error"
+
+        except asyncio.CancelledError:
+            print("Worker task is cancelled")
+            break
+
+        finally:
+            queue.task_done()
+
+
 @asynccontextmanager
 async def custom_lifespan(app: FastAPI):
     print("starting app")
@@ -150,11 +209,20 @@ async def custom_lifespan(app: FastAPI):
     ollama_client = AsyncClient(
         base_url="http://localhost:11434/", timeout=Timeout(20.0)
     )
+
+    # create the async task queue.
+    tasks_queue = Queue()
+    document_task_worker = asyncio.create_task(
+        document_procesing_worker(ollama_client=ollama_client, queue=tasks_queue)
+    )
+
     # yielding the client here, gets saved to request object.
     # then we can get it using request.state.client.
-    yield {"ollama_client": ollama_client}
+    yield {"ollama_client": ollama_client, "document_queue": tasks_queue}
 
     print("shutting down app")
+    document_task_worker.cancel()
+    await asyncio.gather(document_task_worker, return_exceptions=True)
     await ollama_client.aclose()
 
 
@@ -163,6 +231,53 @@ app.add_middleware(CustomMiddlewareForTokens)
 logfire.instrument_fastapi(app)
 
 
+####################################################################################################
+# document ingestion route.
+@app.post("/v1/documents/process", status_code=202)
+async def process_documents(request: Request, user_doc: DocumentProcessRequest):
+    """
+    Accepts the document, assigns a task id,
+    Puts the document in the async queue for processing,
+    returns a 202 response to the user that the document is in processing.
+    """
+
+    task_id = uuid.uuid4()
+
+    MOCK_TASKS_TABLE[task_id] = {
+        "id": task_id,
+        "status": "pending",
+        "result": None,
+        "error": None,
+    }
+
+    queue: Queue = request.state.document_queue
+    await queue.put({"task_id": task_id, "content": user_doc.content})
+
+    print(f"[WORKER] Ingested Task {task_id}. returning receipt")
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "message": "Document processing initiated in the background. ",
+    }
+
+
+#####################################################################################################
+# document view route. To check the status of the document that is currently being processed.
+@app.get("/v1/documents/{task_id}")
+async def fetch_document_processing_status(
+    request: Request, task_id: uuid.UUID
+) -> dict:
+    """
+    allows the users to check the status of the document processing status.
+    """
+    user_doc = MOCK_TASKS_TABLE[task_id]
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return user_doc
+
+
+#####################################################################################################
+# chat completion route.
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def generate_response(
     request: Request,
@@ -216,46 +331,6 @@ async def generate_response(
             asyncio.create_task(deduct_tokens_from_api_key(key_hash, total_tokens_used))
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-    # # try catch block for getting the response from ollama or raise exception.
-    # try:
-    #     ollama_response = await request.state.ollama_client.post(
-    #         "/api/generate", json=ollama_payload
-    #     )
-    #     # if response generation has failed, then send error response, not token cuts.
-    #     if not ollama_response.status_code == 200:
-    #         return ChatCompletionResponse(
-    #             id=uuid.uuid4(),
-    #             model=OLLAMA_MODEL,
-    #             response="Error: failed to generate a response from ollama",
-    #             tokens_consumed=0,
-    #             tokens_remaining=key_record["tokens_balance"],
-    #         )
-
-    #     # if response has generated, do token cuts and send out the response.
-    #     data = ollama_response.json()
-    #     ai_response_text = data.get("response", "")
-    #     input_tokens = len(last_user_prompt) // 4
-    #     output_tokens = len(ai_response_text) // 4
-    #     total = max(1, input_tokens + output_tokens)
-    #     # reduce tokens from the database, for that user of that api key.
-    #     key_record["tokens_balance"] = max(1, key_record["tokens_balance"]) - total
-    #     return ChatCompletionResponse(
-    #         id=uuid.uuid4(),
-    #         model=OLLAMA_MODEL,
-    #         response=ai_response_text,
-    #         tokens_consumed=total,
-    #         tokens_remaining=key_record["tokens_balance"],
-    #     )
-
-    # except TimeoutException:
-    #     return ChatCompletionResponse(
-    #         id=uuid.uuid4(),
-    #         model=OLLAMA_MODEL,
-    #         response="Error: failed to generate a response in the given time",
-    #         tokens_consumed=0,
-    #         tokens_remaining=key_record["tokens_balance"],
-    #     )
 
 
 if __name__ == "__main__":

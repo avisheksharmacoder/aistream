@@ -23,3 +23,8 @@ class ChatCompletionResponse(BaseModel):
     response: str
     tokens_consumed: int
     tokens_remaining: int
+
+
+# document models.
+class DocumentProcessRequest(BaseModel):
+    content: str
